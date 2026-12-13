@@ -386,8 +386,8 @@ def plan_config(
 
     remove_definitions = target == "openai"
     if not remove_definitions and config_header_pattern(target).search(plan.old_text):
+        # Target provider is already configured; nothing to rewrite in config.
         plan.target_header_exists = True
-        plan.error = f"config already contains [model_providers.{target}]"
         return plan
 
     old_header = config_header_pattern(source)
@@ -638,6 +638,7 @@ def build_plan(
     keep_provider_definitions: bool = False,
     fix_null_providers: bool = False,
     preserve_rollout_size: bool = False,
+    thread_ids: set[str] | None = None,
 ) -> Plan:
     validate_provider_id(source, "source")
     validate_provider_id(target, "target")
@@ -659,6 +660,22 @@ def build_plan(
         discovered = []
         issues.append(Issue("error", str(exc)))
     for path, kind, compressed in discovered:
+        if thread_ids is not None:
+            try:
+                first = read_first_nonempty_line(path)
+                if first is None:
+                    continue
+                parsed = json.loads(first[1].decode("utf-8"))
+                if not isinstance(parsed, dict) or parsed.get("type") != "session_meta":
+                    continue
+                payload = parsed.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                tid = payload.get("id", payload.get("session_id"))
+                if tid not in thread_ids:
+                    continue
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
         item = scan_rollout(
             path,
             kind,
@@ -675,6 +692,9 @@ def build_plan(
         issues.append(Issue("error", f"{config.path}: {config.error}"))
 
     state_dbs = inspect_state_dbs(codex_home, source)
+    if thread_ids is not None:
+        for database in state_dbs:
+            database.rows = [row for row in database.rows if row.thread_id in thread_ids]
     for database in state_dbs:
         if database.error:
             issues.append(Issue("error", f"{database.path}: {database.error}"))
@@ -691,7 +711,7 @@ def build_plan(
             )
         )
     elif has_store_matches and config.assignment_count == 0 and config.header_count == 0:
-        if target == "openai":
+        if target == "openai" or config.target_header_exists:
             issues.append(
                 Issue(
                     "warning",
@@ -779,10 +799,13 @@ def build_plan(
             )
         )
 
-    # A matching compressed rollout cannot be scanned, so it is always a hard
-    # blocker.  Unrelated compressed rollouts are also blocked because the
-    # script cannot prove that the logical store is fully understood.
-    if any(item.compressed for item in rollouts):
+    # With a single-thread scope, unrelated compressed rollouts do not affect
+    # safety; only a matching compressed rollout (which cannot be scanned) is a
+    # hard blocker.
+    if thread_ids is not None:
+        if any(item.compressed and item.replacement is not None for item in rollouts):
+            issues.append(Issue("error", "matching .jsonl.zst rollout cannot be scanned; materialize it before applying"))
+    elif any(item.compressed for item in rollouts):
         issues.append(Issue("error", "one or more compressed .jsonl.zst rollouts were discovered; materialize them before applying"))
 
     if not codex_home.exists():
@@ -1153,6 +1176,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Preflight or safely rename a Codex model_provider ID (dry-run by default)."
     )
+    parser.add_argument("--thread-id", action="append", dest="thread_ids", help="restrict the migration to this thread ID (repeatable)")
     parser.add_argument("--from", dest="source", required=True, help="existing provider ID")
     parser.add_argument("--to", dest="target", required=True, help="new provider ID")
     parser.add_argument(
@@ -1196,6 +1220,7 @@ def main(argv: list[str] | None = None) -> int:
             keep_provider_definitions=args.keep_model_providers,
             fix_null_providers=args.fix_null_providers,
             preserve_rollout_size=args.no_backup,
+            thread_ids=set(args.thread_ids) if args.thread_ids else None,
         )
     except (PlanError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1224,6 +1249,7 @@ def main(argv: list[str] | None = None) -> int:
                 keep_provider_definitions=args.keep_model_providers,
                 fix_null_providers=args.fix_null_providers,
                 preserve_rollout_size=args.no_backup,
+                thread_ids=set(args.thread_ids) if args.thread_ids else None,
             )
             print_plan(locked_plan, dry_run=False)
             blockers = [issue for issue in locked_plan.issues if issue.level == "error"]
